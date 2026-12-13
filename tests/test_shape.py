@@ -622,6 +622,12 @@ def test_shape_arrow_invalid():
     with pytest.raises(AssertionError):
         shape(torch.randn(2, 3), 'b s ->')
 
+    with pytest.raises(AssertionError):
+        shape(torch.randn(2, 3, 4), 'b ... d -> ...x')
+
+    with pytest.raises(AssertionError):
+        shape(torch.randn(2, 3, 4), 'b ... d -> x...')
+
 # bracket selection
 
 def test_shape_bracket_select():
@@ -1025,6 +1031,15 @@ def test_shape_invalid_ellipsis_tokens():
     with pytest.raises(AssertionError):
         shape(torch.randn(2, 3, 4), 'b a...b...c d')
 
+    with pytest.raises(AssertionError):
+        shape(torch.randn(2, 3, 4, 5), 'b 1...2 d')
+
+    with pytest.raises(AssertionError):
+        shape(torch.randn(2, 3, 4), 'b _... d')
+
+    with pytest.raises(AssertionError):
+        shape(torch.randn(2, 3, 4), 'b ..._ d')
+
 def test_shape_replace_slice_length_change_ordering():
     parsed = shape(torch.randn(2, 3, 4, 5), 'b spatial...2 d')
 
@@ -1047,3 +1062,208 @@ def test_not_exported_in_top_level_init():
     assert not hasattr(torch_einops_utils, 'assert_shape')
     assert not hasattr(torch_einops_utils, 'ParsedShape')
     assert not hasattr(torch_einops_utils, 'ShapeError')
+
+def test_shape_bracket_named_ellipsis_with_other_ellipses():
+    t = torch.randn(2, 3, 4, 5, 6)
+
+    parsed = shape(t, 'b ... [f...2] d')
+    assert parsed.f == [4, 5]
+    assert parsed.shape == (4, 5)
+    assert parsed.ellipsis == [3]
+    assert parsed.axis('f') == slice(0, 2)
+    assert parsed.replace(f = (10, 20, 30)) == (10, 20, 30)
+
+    parsed2 = shape(t, 'b [a...2] [c...2]')
+    assert parsed2.a == [3, 4]
+    assert parsed2.c == [5, 6]
+    assert parsed2.shape == (3, 4, 5, 6)
+    assert parsed2.axis('a') == slice(0, 2)
+    assert parsed2.axis('c') == slice(2, 4)
+
+    parsed3 = shape(torch.randn(2, 3, 4), '[...b] a')
+    assert parsed3.b == [2, 3]
+    assert parsed3.axis('b') == slice(0, 2)
+    assert parsed3.replace(b = (9, 8, 7)) == (9, 8, 7)
+
+def test_shape_group_wildcard_and_unresolvable_arrow():
+    t = torch.randn(2, 48, 3)
+
+    parsed = shape(t, 'b (_ 8) d')
+    assert parsed.b == 2 and parsed.d == 3
+
+    with pytest.raises(ShapeError):
+        shape(torch.randn(2, 50, 3), 'b (_ 8) d')
+
+    parsed_w = shape(t, 'b (_ h) d')
+    assert 'h' not in parsed_w
+
+    parsed_w_known = shape(t, 'b (_ h) d', h = 8)
+    assert parsed_w_known.h == 8
+
+    with pytest.raises(ShapeError):
+        shape(t, 'b (h w) d -> h')
+
+    assert not exists(shape(t, 'b (h w) d -> h', throw_error = False))
+
+def test_shape_zero_length_fixed_ellipsis():
+    t = torch.randn(2, 3, 4)
+
+    parsed = shape(t, 'b ... f...0')
+    assert parsed.f == []
+    assert parsed.axis('f') == slice(3, 3)
+
+    parsed2 = shape(torch.randn(2, 4), 'b f...0 d')
+    assert parsed2.f == []
+    assert parsed2.axis('f') == slice(1, 1)
+
+def test_size_edge_cases():
+    assert size(torch.randn(5), 'n') == 5
+    assert size(torch.randn(48), '(h w)', h = 8) == 48
+    assert size(torch.randn(48), '(h w) -> w', h = 8) == 6
+    assert size(torch.randn(2, 5, 3), 'b [...] d') == 5
+
+    with pytest.raises(TypeError):
+        size(torch.randn(2, 5, 6, 3), 'b [...] d')
+
+def test_parsed_shape_subclass_unpack():
+    class FactorShape(ParsedShape):
+        def unpack(self):
+            yield self.b
+            yield self.ellipsis
+            yield self.d
+
+    raw = shape(torch.randn(2, 3, 4, 5), 'b ... d')
+    sub = FactorShape(raw._pat, raw._raw, raw._shape, raw._solved)
+    assert tuple(sub) == (2, [3, 4], 5)
+    assert len(sub) == 3
+
+def test_assert_shape_decorator_signature_variants():
+    @assert_shape({'x': 'b s d', 'mask': 'b s'})
+    def fn_kwonly(x, *, mask = None):
+        return x
+
+    fn_kwonly(torch.randn(2, 3, 4), mask = torch.randn(2, 3))
+    with pytest.raises(ShapeError):
+        fn_kwonly(torch.randn(2, 3, 4), mask = torch.randn(2, 9))
+
+    @assert_shape({'x': 'b s d'})
+    def fn_kwargs(**kwargs):
+        return kwargs['x']
+
+    fn_kwargs(x = torch.randn(2, 3, 4))
+    with pytest.raises(ShapeError):
+        fn_kwargs(x = torch.randn(2, 3))
+
+    @assert_shape('b s d')
+    def fn_posonly(x, /):
+        return x
+
+    fn_posonly(torch.randn(2, 3, 4))
+    with pytest.raises(ShapeError):
+        fn_posonly(torch.randn(2, 3))
+
+    class Net:
+        @assert_shape('b s d')
+        def forward(self, x):
+            return x
+
+        @assert_shape('b s d')
+        def var_forward(self, *args):
+            return args[0]
+
+    net = Net()
+    net.forward(torch.randn(2, 3, 4))
+    net.forward(x = torch.randn(2, 3, 4))
+    with pytest.raises(ShapeError):
+        net.forward(torch.randn(2, 3))
+
+    net.var_forward(torch.randn(2, 3, 4))
+    with pytest.raises(ShapeError):
+        net.var_forward(torch.randn(2, 3))
+
+    # parsed.shape is always a plain tuple
+    assert type(shape(torch.randn(2, 3, 4), 'b s d').shape) is tuple
+    assert type(shape(torch.randn(2, 3, 4), '[...] d').shape) is tuple
+    assert type(shape(torch.randn(2, 3, 4), 'b [s] d').shape) is tuple
+
+    # cross-argument group solving
+    assert_shape([(torch.randn(2, 48, 3), 'b (h w) d'), (torch.randn(2, 8, 6), 'b h w')], h = 8)
+    with pytest.raises(ShapeError):
+        assert_shape([(torch.randn(2, 48, 3), 'b (h w) d'), (torch.randn(2, 8, 7), 'b h w')], h = 8)
+
+    # cross-argument ellipsis consistency
+    assert_shape([(torch.randn(2, 3, 4, 5), 'b ...s d'), (torch.randn(2, 3, 4, 6), 'b ...s e')])
+    with pytest.raises(ShapeError):
+        assert_shape([(torch.randn(2, 3, 4, 5), 'b ...s d'), (torch.randn(2, 3, 9, 6), 'b ...s e')])
+
+def test_torch_compile_dynamic_zero_recompiles():
+    from torch_einops_utils.shape import parse_pattern
+
+    parse_pattern.cache_clear()
+    torch._dynamo.reset()
+
+    compiles = 0
+    def backend(gm, example_inputs):
+        nonlocal compiles
+        compiles += 1
+        return gm
+
+    @assert_shape({'x': 'b n d', 'm': 'b n'})
+    def step(x, m):
+        b, n = shape(x, '[b n] d')
+        d = size(x, '... [d]')
+        if is_shape(x, 'b n d', d = d):
+            out = x + n + b
+        else:
+            out = x
+        return out + m.unsqueeze(-1)
+
+    compiled = torch.compile(step, backend = backend, dynamic = True, fullgraph = True)
+
+    for b, n, d in [(2, 4, 8), (3, 7, 8), (5, 11, 8)]:
+        x = torch.randn(b, n, d)
+        m = torch.randn(b, n)
+        assert torch.allclose(compiled(x, m), step(x, m))
+
+    assert compiles == 1
+
+def test_torch_compile_fullgraph_all_parsed_methods():
+    from einops import rearrange
+    from torch_einops_utils.shape import parse_pattern
+
+    parse_pattern.cache_clear()
+    torch._dynamo.reset()
+
+    compiles = 0
+    def backend(gm, example_inputs):
+        nonlocal compiles
+        compiles += 1
+        return gm
+
+    @assert_shape({'x': 'b (h w) d', 'm': 'b s'}, h = 8, d = 4)
+    def step(x, m):
+        px = shape(x, 'b (h w) d', h = 8)
+        pm = shape(m, 'b s')
+        assert_shape([(x, 'b n d'), (m, 'b n')])
+
+        rearranged = rearrange(x, 'b (h w) d -> b h w d', **px)
+        pe = shape(rearranged, 'b ... d')
+
+        extra = (
+            (1 if px.matches(pm) else 0)
+            + (1 if 'b' in pe else 0)
+            + (0 if 'missing' in pe else 1)
+            + pe.get('missing', 1)
+            + pe.axis('d')
+            + len(pe.replace(b = 1))
+        )
+        return rearranged + extra
+
+    compiled = torch.compile(step, backend = backend, dynamic = True, fullgraph = True)
+
+    for b, n in [(2, 16), (3, 24), (5, 32)]:
+        x = torch.randn(b, n, 4)
+        m = torch.randn(b, n)
+        assert torch.allclose(compiled(x, m), step(x, m))
+
+    assert compiles == 1

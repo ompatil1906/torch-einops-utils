@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import re
 import inspect
+import re
+import sys
 from collections import namedtuple
 from functools import wraps
 from math import prod
@@ -16,6 +17,17 @@ DELIMITERS = '()[]'
 NAME_RE = re.compile(r'[\w\-]+')
 
 SYM_INT = getattr(torch, 'SymInt', int)
+_ASSERT_TYPES = (int, SYM_INT, tuple, list) if SYM_INT is not int else (int, tuple, list)
+_INT_TYPES = (int, SYM_INT) if SYM_INT is not int else int
+
+_is_compiling = getattr(getattr(torch, 'compiler', None), 'is_compiling', lambda: False)
+
+_MISSING = object()
+_FAILED = object()
+_END_ZERO_SLICE = slice(sys.maxsize, sys.maxsize)
+
+_PATTERN_CACHE = {}
+_MAX_CACHE_SIZE = 512
 
 # exceptions
 
@@ -36,508 +48,699 @@ def divisible_by(num, den):
 def is_anonymous_or_num(name):
     return name in ANONYMOUS_AXES or name.isdigit()
 
-# tokens
-# a pattern is a sequence of factors, each of which consumes tensor dims
-# 'name'     - one dim, bound to a name or a '1' / '_' literal
-# 'select'   - consecutive dims, each bound to a name, marked for selection with [...]
-# 'group'    - one dim, constrained to be the product of its names
-# 'ellipsis' - `length` dims (variable length if None), optionally bound to a name
+def _pos(loc, ndim):
+    return loc if loc >= 0 else ndim + loc
 
-Token = namedtuple('Token', ('kind', 'names', 'length'), defaults = ((), None))
+# compiled pattern
+# a pattern has at most one variable-length ellipsis, so every factor sits at a static coordinate:
+#   int >= 0 -> offset from the left
+#   int < 0  -> offset from the right (after a variable-length ellipsis)
+#   slice    -> fixed- or variable-length ellipsis span
+#   None     -> axis inside a product group, solved at match time
 
-def _num_dims(tok):
-    if tok.kind in ('ellipsis', 'select_ellipsis'):
-        return tok.length
-    return len(tok.names) if tok.kind in ('name', 'select') else 1
+Group = namedtuple('Group', ('loc', 'names', 'lit_prod', 'has_wildcard', 'repr'))
 
-def _is_variable(tok):
-    return tok.kind in ('ellipsis', 'select_ellipsis') and not exists(tok.length)
+class Pattern:
+    __slots__ = (
+        'axes', 'ellipsis_slice', 'fixed_ndim', 'group_pos', 'groups',
+        'has_arrow', 'has_var', 'is_simple', 'literals', 'out_axes',
+        'pattern', 'selection', 'size_index',
+    )
 
-# parsing
+    def __init__(self, **fields):
+        for k, v in fields.items():
+            setattr(self, k, v)
 
-def validate_name(name, pattern):
+# parsing and compilation
+
+def _validate_name(name, pattern):
     if not is_anonymous_or_num(name):
         assert NAME_RE.fullmatch(name), f'pattern "{pattern}" has invalid axis name "{name}"'
 
-def _ellipsis_token(token_str, pattern):
-    assert token_str.count('...') == 1, f'pattern "{pattern}" has invalid ellipsis "{token_str}"'
-
-    prefix, suffix = token_str.split('...')
-    name, length = None, None
+def _parse_ellipsis(tok, pattern):
+    assert tok.count('...') == 1, f'pattern "{pattern}" has invalid ellipsis "{tok}"'
+    prefix, suffix = tok.split('...')
 
     if suffix.isdigit():
-        length = int(suffix)
-        name = prefix or None
+        name, length = prefix or None, int(suffix)
     elif suffix:
-        assert not prefix, f'pattern "{pattern}" has invalid ellipsis "{token_str}"'
-        name = suffix
-    elif prefix:
-        name = prefix
+        assert not prefix, f'pattern "{pattern}" has invalid ellipsis "{tok}"'
+        name, length = suffix, None
+    else:
+        name, length = prefix or None, None
 
     if exists(name):
-        validate_name(name, pattern)
+        assert not is_anonymous_or_num(name), f'pattern "{pattern}" has invalid ellipsis name "{name}"'
+        _validate_name(name, pattern)
 
-    return Token('ellipsis', (name,) if exists(name) else (), length)
+    return name, length
 
-def _tokenize(pattern):
-    tokens = []
-    i, n = 0, len(pattern)
+def _tokenize(src, pattern):
+    # each factor is ('axis', name, selected), ('group', items, False), or ('ellipsis', name, length, selected)
+
+    factors = []
+    i, n = 0, len(src)
 
     while i < n:
-        if pattern[i].isspace():
+        ch = src[i]
+
+        if ch.isspace():
             i += 1
             continue
 
-        if pattern[i] == '(':
-            j = pattern.find(')', i)
+        if ch == '(':
+            j = src.find(')', i)
             assert j != -1, f'pattern "{pattern}" has an unclosed parenthesis'
-            assert '(' not in pattern[i + 1:j], f'pattern "{pattern}" has nested parentheses, which are not supported'
-            assert not any(c in pattern[i + 1:j] for c in '[]'), f'pattern "{pattern}" cannot select axes inside a group'
 
-            group_names = pattern[i + 1:j].strip().split()
-            assert len(group_names) > 0, f'pattern "{pattern}" has an empty group'
+            inner = src[i + 1:j]
+            assert '(' not in inner, f'pattern "{pattern}" has nested parentheses, which are not supported'
+            assert '[' not in inner and ']' not in inner, f'pattern "{pattern}" cannot select axes inside a group'
 
-            if len(group_names) == 1 and '...' in group_names[0]:
-                tokens.append(_ellipsis_token(group_names[0], pattern))
+            items = inner.split()
+            assert items, f'pattern "{pattern}" has an empty group'
+
+            if len(items) == 1 and '...' in items[0]:
+                factors.append(('ellipsis', *_parse_ellipsis(items[0], pattern), False))
             else:
-                for name in group_names:
-                    validate_name(name, pattern)
-                tokens.append(Token('group', tuple(group_names)))
+                for item in items:
+                    _validate_name(item, pattern)
+                factors.append(('group', tuple(items), False))
 
             i = j + 1
             continue
 
-        if pattern[i] == '[':
-            j = pattern.find(']', i)
+        if ch == '[':
+            j = src.find(']', i)
             assert j != -1, f'pattern "{pattern}" has an unclosed bracket'
-            assert not any(c in pattern[i + 1:j] for c in DELIMITERS), f'pattern "{pattern}" has invalid nested syntax inside brackets'
 
-            selected = pattern[i + 1:j].split()
-            assert len(selected) > 0, f'pattern "{pattern}" has an empty bracket'
+            inner = src[i + 1:j]
+            assert not any(c in inner for c in DELIMITERS), f'pattern "{pattern}" has invalid nested syntax inside brackets'
 
-            for name in selected:
-                if '...' in name:
-                    ellipsis_token = _ellipsis_token(name, pattern)
-                    tokens.append(Token('select_ellipsis', ellipsis_token.names, ellipsis_token.length))
-                    continue
+            items = inner.split()
+            assert items, f'pattern "{pattern}" has an empty bracket'
 
-                validate_name(name, pattern)
-                assert not is_anonymous_or_num(name), f'pattern "{pattern}" can only select named axes, but got "{name}"'
-                tokens.append(Token('select', (name,)))
+            for item in items:
+                if '...' in item:
+                    factors.append(('ellipsis', *_parse_ellipsis(item, pattern), True))
+                else:
+                    _validate_name(item, pattern)
+                    assert not is_anonymous_or_num(item), f'pattern "{pattern}" can only select named axes, but got "{item}"'
+                    factors.append(('axis', item, True))
 
             i = j + 1
             continue
 
-        if pattern[i] in ')]':
-            closing = 'bracket' if pattern[i] == ']' else 'parenthesis'
+        if ch in ')]':
+            closing = 'bracket' if ch == ']' else 'parenthesis'
             raise AssertionError(f'pattern "{pattern}" has an unmatched closing {closing}')
 
         j = i
-        while j < n and not pattern[j].isspace() and pattern[j] not in DELIMITERS:
+        while j < n and not src[j].isspace() and src[j] not in DELIMITERS:
             j += 1
 
-        token_str = pattern[i:j]
+        tok = src[i:j]
         i = j
 
-        if '...' in token_str:
-            tokens.append(_ellipsis_token(token_str, pattern))
+        if '...' in tok:
+            factors.append(('ellipsis', *_parse_ellipsis(tok, pattern), False))
+        else:
+            _validate_name(tok, pattern)
+            factors.append(('axis', tok, False))
+
+    assert factors, f'pattern "{pattern}" is empty'
+    return factors
+
+def _compile_arrow(right, pattern, axes, has_ellipsis, fallback):
+    assert right.strip(), f'pattern "{pattern}" has nothing after the arrow "->"'
+
+    sel, seen = [], set()
+
+    for fac in _tokenize(right, pattern):
+        kind = fac[0]
+        if kind == 'group' or fac[-1]:
+            raise AssertionError(f'pattern "{pattern}" cannot use groups or brackets after the arrow "->"')
+
+        if kind == 'ellipsis':
+            assert not exists(fac[1]) and not exists(fac[2]), f'pattern "{pattern}" only supports bare "..." after the arrow "->"'
+            assert has_ellipsis, f'pattern "{pattern}" uses "..." after the arrow "->" but the left side has no ellipsis'
+            assert '...' not in seen, f'pattern "{pattern}" repeats axis "..." after the arrow "->"'
+            seen.add('...')
+            sel.append((None, fallback))
             continue
 
-        validate_name(token_str, pattern)
-        tokens.append(Token('name', (token_str,)))
+        name = fac[1]
+        assert not is_anonymous_or_num(name), f'pattern "{pattern}" can only select named axes after the arrow "->", but got "{name}"'
+        assert name in axes, f'pattern "{pattern}" selects axis "{name}" that is not on the left side of "->"'
+        assert name not in seen, f'pattern "{pattern}" repeats axis "{name}" after the arrow "->"'
+        seen.add(name)
+        sel.append((name, axes[name]))
 
-    assert len(tokens) > 0, f'pattern "{pattern}" is empty'
-    assert sum(_is_variable(tok) for tok in tokens) <= 1, f'pattern "{pattern}" has more than one variable-length ellipsis'
+    return tuple(sel)
 
-    return tokens
-
-def _collect_names(tokens, pattern):
-    names = []
-    seen = set()
-
-    for tok in tokens:
-        for name in tok.names:
-            if is_anonymous_or_num(name):
-                continue
-            assert name not in seen, f'pattern "{pattern}" repeats axis "{name}"'
-            seen.add(name)
-            names.append(name)
-
-    return names
-
-_PATTERN_CACHE = dict()
-_MAX_CACHE_SIZE = 512
-
-def parse_pattern(pattern):
-    cached = _PATTERN_CACHE.get(pattern)
-    if cached is not None:
-        return cached
-
+def _compile_pattern(pattern):
     assert isinstance(pattern, str), f'pattern must be a string, got {type(pattern).__name__}'
 
     left, *rest = pattern.split('->')
     assert len(rest) <= 1, f'pattern "{pattern}" has more than one arrow "->"'
 
-    tokens = _tokenize(left)
-    names = _collect_names(tokens, pattern)
+    factors = _tokenize(left, pattern)
 
-    selected = [tok for tok in tokens if tok.kind in ('select', 'select_ellipsis')]
+    # pass 1: locate optional variable-length ellipsis and fixed widths
 
-    if len(rest) == 0:
-        selection = []
+    var_idx, var_left, var_right = None, 0, 0
 
-        for tok in selected:
-            if tok.kind == 'select':
-                selection.extend(Token('name', (name,)) for name in tok.names)
+    for idx, fac in enumerate(factors):
+        if fac[0] == 'ellipsis' and not exists(fac[2]):
+            assert not exists(var_idx), f'pattern "{pattern}" has more than one variable-length ellipsis'
+            var_idx = idx
+            continue
+
+        width = fac[2] if fac[0] == 'ellipsis' else 1
+        if not exists(var_idx):
+            var_left += width
+        else:
+            var_right += width
+
+    has_var = exists(var_idx)
+    fixed_ndim = var_left + var_right
+
+    # pass 2: assign static coordinates to every factor
+
+    axes, group_pos = {}, {}
+    literals, groups, bracket_sel = [], [], []
+    ellipsis_slice = first_named_ellipsis = None
+    has_ellipsis = False
+
+    pos, rem = 0, var_right
+
+    for idx, fac in enumerate(factors):
+        kind = fac[0]
+        before_var = not has_var or idx < var_idx
+
+        if kind != 'ellipsis':
+            if before_var:
+                loc, pos = pos, pos + 1
             else:
-                selection.append(Token('ellipsis', tok.names, tok.length))
+                loc, rem = -rem, rem - 1
 
-        res = (tokens, names, selection or None)
+            if kind == 'axis':
+                name, selected = fac[1], fac[2]
+                if is_anonymous_or_num(name):
+                    if name.isdigit():
+                        literals.append((loc, int(name)))
+                else:
+                    assert name not in axes, f'pattern "{pattern}" repeats axis "{name}"'
+                    axes[name] = loc
+                    if selected:
+                        bracket_sel.append((name, loc))
+                continue
+
+            items = fac[1]
+            group_names, lit_prod, has_wildcard = [], 1, False
+
+            for item in items:
+                if item == '_':
+                    has_wildcard = True
+                elif item.isdigit():
+                    lit_prod *= int(item)
+                else:
+                    assert item not in axes, f'pattern "{pattern}" repeats axis "{item}"'
+                    axes[item] = None
+                    group_pos[item] = loc
+                    group_names.append(item)
+
+            groups.append(Group(loc, tuple(group_names), lit_prod, has_wildcard, f'({" ".join(items)})'))
+            continue
+
+        name, length, selected = fac[1], fac[2], fac[3]
+        has_ellipsis = True
+
+        if not exists(length):
+            loc = slice(var_left, -var_right if var_right else None)
+        elif before_var:
+            loc, pos = slice(pos, pos + length), pos + length
+        else:
+            if length == 0:
+                loc = slice(-rem, -rem) if rem > 0 else _END_ZERO_SLICE
+            else:
+                loc = slice(-rem, -rem + length if rem > length else None)
+            rem -= length
+
+        if not exists(name):
+            ellipsis_slice = loc
+            if selected:
+                bracket_sel.append((None, loc))
+        else:
+            assert name not in axes, f'pattern "{pattern}" repeats axis "{name}"'
+            axes[name] = loc
+            first_named_ellipsis = default(first_named_ellipsis, loc)
+            if selected:
+                bracket_sel.append((name, loc))
+
+    # selection (arrow or brackets)
+
+    has_arrow = len(rest) == 1
+
+    if has_arrow:
+        assert not bracket_sel, f'pattern "{pattern}" cannot combine brackets with "->"'
+        selection = _compile_arrow(rest[0], pattern, axes, has_ellipsis, default(ellipsis_slice, first_named_ellipsis))
     else:
-        assert not selected, f'pattern "{pattern}" cannot combine brackets with "->"'
+        selection = tuple(bracket_sel)
 
-        right = rest[0]
-        assert len(right.strip()) > 0, f'pattern "{pattern}" has nothing after the arrow "->"'
+    out_axes = {name: loc for name, loc in selection if exists(name)} if selection else axes
 
-        selection = []
-        seen = set()
-        left_has_ellipsis = any(tok.kind in ('ellipsis', 'select_ellipsis') for tok in tokens)
+    if selection:
+        size_index = selection[0][1] if len(selection) == 1 and isinstance(selection[0][1], int) else None
+    else:
+        size_index = 0 if (not has_var and fixed_ndim == 1) else None
 
-        for tok in _tokenize(right):
-            if tok.kind in ('group', 'select', 'select_ellipsis'):
-                raise AssertionError(f'pattern "{pattern}" cannot use groups or brackets after the arrow "->"')
+    return Pattern(
+        pattern = pattern,
+        fixed_ndim = fixed_ndim,
+        has_var = has_var,
+        literals = tuple(literals),
+        groups = tuple(groups),
+        axes = axes,
+        group_pos = group_pos,
+        ellipsis_slice = ellipsis_slice,
+        has_arrow = has_arrow,
+        selection = selection,
+        out_axes = out_axes,
+        size_index = size_index,
+        is_simple = not literals and not groups,
+    )
 
-            if tok.kind == 'ellipsis':
-                assert not exists(tok.length), f'pattern "{pattern}" only supports bare "..." after the arrow "->"'
-                assert left_has_ellipsis, f'pattern "{pattern}" uses "..." after the arrow "->" but the left side has no ellipsis'
-                key = '...'
-            else:
-                key = tok.names[0]
-                assert not is_anonymous_or_num(key), f'pattern "{pattern}" can only select named axes after the arrow "->", but got "{key}"'
+def parse_pattern(pattern):
+    if type(pattern) is not str:
+        assert isinstance(pattern, str), f'pattern must be a string, got {type(pattern).__name__}'
 
-            assert key == '...' or key in names, f'pattern "{pattern}" selects axis "{key}" that is not on the left side of "->"'
-            assert key not in seen, f'pattern "{pattern}" repeats axis "{key}" after the arrow "->"'
-            seen.add(key)
-            selection.append(tok)
+    if _is_compiling():
+        return _compile_pattern(pattern)
 
-        res = (tokens, names, selection)
+    cached = _PATTERN_CACHE.get(pattern)
+    if exists(cached):
+        return cached
+
+    pat = _compile_pattern(pattern)
 
     if len(_PATTERN_CACHE) >= _MAX_CACHE_SIZE:
-        _PATTERN_CACHE.pop(next(iter(_PATTERN_CACHE)))
+        oldest = next(iter(_PATTERN_CACHE), None)
+        if exists(oldest):
+            _PATTERN_CACHE.pop(oldest, None)
 
-    _PATTERN_CACHE[pattern] = res
-    return res
+    _PATTERN_CACHE[pattern] = pat
+    return pat
 
 parse_pattern.cache_clear = _PATTERN_CACHE.clear
 
-# matching
+# validation and extraction
 
-def match(tokens, shape, assertions):
-    fixed_len_sum = sum(_num_dims(tok) or 0 for tok in tokens)
+def _check_assertions(pat, assertions):
+    for name, value in assertions.items():
+        assert isinstance(value, _ASSERT_TYPES), f'assertion for axis "{name}" must be an int, tuple, or list, got {type(value).__name__}'
+        assert name in pat.axes, f'asserted axis "{name}" is not in pattern "{pat.pattern}"'
 
-    if any(_is_variable(tok) for tok in tokens):
-        if fixed_len_sum > len(shape):
-            raise ShapeError(f'expected at least {fixed_len_sum} dims, got {len(shape)}')
-        var_len = len(shape) - fixed_len_sum
-    else:
-        if fixed_len_sum != len(shape):
-            raise ShapeError(f'expected {fixed_len_sum} dims, got {len(shape)}')
-        var_len = 0
+def _err(raw, pat, reason):
+    return ShapeError(f'tensor of shape {tuple(raw)} does not match pattern "{pat.pattern}": {reason}')
 
-    dims, indices = dict(), dict()
-    known = dict(assertions)
-    ellipsis_shape = None
-    curr = 0
+def _rank_error(raw, pat):
+    qual = 'at least ' if pat.has_var else ''
+    return _err(raw, pat, f'expected {qual}{pat.fixed_ndim} dims, got {len(raw)}')
 
-    for tok in tokens:
-        if tok.kind in ('ellipsis', 'select_ellipsis'):
-            length = default(tok.length, var_len)
+def _solve_groups(pat, raw, assertions, ndim, raise_err):
+    solved = {}
 
-            dim_val = tuple(shape[curr:curr + length])
-            start, end = curr, curr + length
-            curr = end
+    for g in pat.groups:
+        dim_val = raw[g.loc]
+        known_prod = g.lit_prod
+        unknown, num_unknown = None, 0
 
-            name = tok.names[0] if tok.names else None
-
-            if not exists(name):
-                ellipsis_shape = list(dim_val)
-                indices['...'] = slice(start, end)
-                continue
-
-            if name in known:
-                expected = tuple(known[name]) if isinstance(known[name], (tuple, list)) else known[name]
-                if tuple(dim_val) != expected:
-                    raise ShapeError(f'axis "{name}" at position {start}:{end} should be {known[name]}, got {list(dim_val)}')
-
-            dims[name] = list(dim_val)
-            indices[name] = slice(start, end)
-            continue
-
-        if tok.kind == 'group':
-            dim_val = shape[curr]
-            start = curr
-            curr += 1
-
-            group_known = dict()
-            for name in tok.names:
-                if name in known:
-                    group_known[name] = known[name]
-                elif name.isdigit():
-                    group_known[name] = int(name)
-
-            unknown = [name for name in tok.names if name not in group_known and name != '_']
-            known_product = prod(group_known.values())
-            group_repr = f'({" ".join(tok.names)})'
-
-            if len(unknown) == 0:
-                if known_product != dim_val:
-                    raise ShapeError(f'group "{group_repr}" at position {start} should have product {known_product}, got {dim_val}')
+        for name in g.names:
+            val = assertions.get(name)
+            if exists(val):
+                if not isinstance(val, _INT_TYPES):
+                    if not raise_err:
+                        return _FAILED
+                    raise _err(raw, pat, f'group "{g.repr}" at position {_pos(g.loc, ndim)} expects int for axis "{name}", got {val}')
+                known_prod *= val
+                solved[name] = val
             else:
-                if not divisible_by(dim_val, known_product):
-                    raise ShapeError(f'group "{group_repr}" at position {start} should have product divisible by {known_product}, got {dim_val}')
+                unknown = name
+                num_unknown += 1
 
-                if len(unknown) == 1:
-                    known[unknown[0]] = dim_val // known_product if known_product != 0 else 0
-
-            for name, size in known.items():
-                if name in tok.names and not is_anonymous_or_num(name):
-                    dims[name] = size
-                    indices[name] = start
-
+        if num_unknown == 0 and not g.has_wildcard:
+            if known_prod != dim_val:
+                if not raise_err:
+                    return _FAILED
+                raise _err(raw, pat, f'group "{g.repr}" at position {_pos(g.loc, ndim)} should have product {known_prod}, got {dim_val}')
             continue
 
-        # name / select - one dim per name
+        if not divisible_by(dim_val, known_prod):
+            if not raise_err:
+                return _FAILED
+            raise _err(raw, pat, f'group "{g.repr}" at position {_pos(g.loc, ndim)} should have product divisible by {known_prod}, got {dim_val}')
 
-        for name in tok.names:
-            dim_val = shape[curr]
-            start = curr
-            curr += 1
+        if num_unknown == 1 and not g.has_wildcard:
+            solved[unknown] = dim_val // known_prod if known_prod != 0 else 0
 
-            if is_anonymous_or_num(name):
-                if name.isdigit() and dim_val != int(name):
-                    raise ShapeError(f'axis at position {start} should be of size {int(name)}, got {dim_val}')
+    return solved
+
+def _validate(pat, raw, assertions, raise_err, check_keys = True):
+    ndim = len(raw)
+
+    if (ndim < pat.fixed_ndim) if pat.has_var else (ndim != pat.fixed_ndim):
+        if check_keys and assertions:
+            _check_assertions(pat, assertions)
+        if raise_err:
+            raise _rank_error(raw, pat)
+        return _FAILED
+
+    if pat.literals:
+        for loc, expected in pat.literals:
+            if raw[loc] != expected:
+                if check_keys and assertions:
+                    _check_assertions(pat, assertions)
+                if not raise_err:
+                    return _FAILED
+                raise _err(raw, pat, f'axis at position {_pos(loc, ndim)} should be of size {expected}, got {raw[loc]}')
+
+    if assertions:
+        axes = pat.axes
+        for name, expected in assertions.items():
+            if check_keys:
+                assert isinstance(expected, _ASSERT_TYPES), f'assertion for axis "{name}" must be an int, tuple, or list, got {type(expected).__name__}'
+
+            loc = axes.get(name, _MISSING)
+            if loc is _MISSING:
+                assert not check_keys, f'asserted axis "{name}" is not in pattern "{pat.pattern}"'
                 continue
 
-            if name in known and known[name] != dim_val:
-                raise ShapeError(f'axis "{name}" at position {start} should be {known[name]}, got {dim_val}')
+            if not exists(loc):
+                continue
 
-            dims[name] = dim_val
-            indices[name] = start
+            if isinstance(loc, slice):
+                actual = raw[loc]
+                if actual == (tuple(expected) if isinstance(expected, list) else expected):
+                    continue
+                if check_keys and len(assertions) > 1:
+                    _check_assertions(pat, assertions)
+                if not raise_err:
+                    return _FAILED
+                start, stop, _ = loc.indices(ndim)
+                raise _err(raw, pat, f'axis "{name}" at position {start}:{stop} should be {expected}, got {list(actual)}')
 
-    return dims, indices, ellipsis_shape
+            if raw[loc] != expected:
+                if check_keys and len(assertions) > 1:
+                    _check_assertions(pat, assertions)
+                if not raise_err:
+                    return _FAILED
+                raise _err(raw, pat, f'axis "{name}" at position {_pos(loc, ndim)} should be {expected}, got {raw[loc]}')
 
-# main
+    return _solve_groups(pat, raw, assertions, ndim, raise_err) if pat.groups else None
 
-def shape(
-    t,
-    pattern,
-    *,
-    throw_error = True,
-    **assertions
-):
+def _select_shape(pat, raw, solved, raise_err):
+    sel = pat.selection
+    if not sel:
+        return tuple(raw)
+
+    out = []
+    for name, loc in sel:
+        if not exists(loc):
+            if not exists(solved) or name not in solved:
+                if not raise_err:
+                    return _FAILED
+                raise _err(raw, pat, f'cannot resolve axis "{name}"')
+            out.append(solved[name])
+        elif isinstance(loc, slice):
+            out.extend(raw[loc])
+        else:
+            out.append(raw[loc])
+
+    return tuple(out)
+
+# main api
+
+def shape(t, pattern, *, throw_error = True, **assertions):
     assert is_tensor(t), f'shape() expects a tensor, got {type(t).__name__}'
 
-    tokens, names, selection = parse_pattern(pattern)
+    pat = parse_pattern(pattern)
+    raw = t.shape
 
-    for name, value in assertions.items():
-        assert isinstance(value, (int, SYM_INT, tuple, list)), f'assertion for axis "{name}" must be an int, tuple, or list, got {type(value).__name__}'
-        assert name in names, f'asserted axis "{name}" is not in pattern "{pattern}"'
+    if not assertions and pat.is_simple:
+        ndim = len(raw)
+        if (ndim < pat.fixed_ndim) if pat.has_var else (ndim != pat.fixed_ndim):
+            if throw_error:
+                raise _rank_error(raw, pat)
+            return None
 
-    try:
-        dims, indices, ellipsis_shape = match(tokens, t.shape, assertions)
-    except ShapeError as err:
-        if throw_error:
-            raise ShapeError(f'tensor of shape {tuple(t.shape)} does not match pattern "{pattern}": {err}') from None
+        return ParsedShape(pat, raw, _select_shape(pat, raw, None, throw_error))
+
+    solved = _validate(pat, raw, assertions, throw_error)
+    if solved is _FAILED:
         return None
 
-    return ParsedShape(t.shape, pattern, dims, indices, ellipsis_shape, tokens = tokens, selection = selection)
+    out = _select_shape(pat, raw, solved, throw_error)
+    if out is _FAILED:
+        return None
 
-def is_shape(
-    t,
-    pattern,
-    **assertions
-) -> bool:
-    assert '->' not in pattern, f'is_shape() does not support arrow patterns, given "{pattern}"'
+    return ParsedShape(pat, raw, out, solved)
+
+def is_shape(t, pattern, **assertions) -> bool:
+    pat = parse_pattern(pattern)
+    assert not pat.has_arrow, f'is_shape() does not support arrow patterns, given "{pattern}"'
 
     if not is_tensor(t):
         return False
 
-    return exists(shape(t, pattern, throw_error = False, **assertions))
+    if not assertions and pat.is_simple:
+        ndim = t.ndim
+        return (ndim >= pat.fixed_ndim) if pat.has_var else (ndim == pat.fixed_ndim)
 
-def size(
-    t,
-    pattern,
-    **assertions
-) -> int:
-    return int(shape(t, pattern, **assertions))
+    return _validate(pat, t.shape, assertions, False) is not _FAILED
+
+def size(t, pattern, **assertions) -> int:
+    assert is_tensor(t), f'shape() expects a tensor, got {type(t).__name__}'
+
+    pat = parse_pattern(pattern)
+    raw = t.shape
+
+    if not assertions and pat.is_simple and exists(pat.size_index):
+        ndim = len(raw)
+        if (ndim >= pat.fixed_ndim) if pat.has_var else (ndim == pat.fixed_ndim):
+            return raw[pat.size_index]
+        raise _rank_error(raw, pat)
+
+    solved = _validate(pat, raw, assertions, True)
+
+    if exists(pat.size_index):
+        return raw[pat.size_index]
+
+    out = _select_shape(pat, raw, solved, True)
+    if len(out) != 1:
+        raise TypeError(f'cannot interpret shape {out} as an int - expected exactly one dim, got {len(out)}')
+
+    return out[0]
 
 # parsed shape
 
-def _extract_selection(tokens, selection, dims, indices, ellipsis):
-    left_ellipsis_name = next(
-        (tok.names[0] for tok in tokens if tok.kind in ('ellipsis', 'select_ellipsis') and tok.names),
-        None
-    )
-
-    sel_dims, sel_indices, sel_items = dict(), dict(), []
-    pos = 0
-
-    for tok in selection:
-        if tok.kind == 'ellipsis':
-            item = ellipsis if exists(ellipsis) else dims[left_ellipsis_name]
-            sel_indices['...'] = slice(pos, pos + len(item))
-
-            if tok.names:
-                sel_dims[tok.names[0]] = item
-        else:
-            name = tok.names[0]
-            item = dims[name]
-            sel_dims[name] = item
-            sel_indices[name] = pos if not isinstance(item, (tuple, list)) else slice(pos, pos + len(item))
-
-        sel_items.append(item)
-        pos += len(item) if isinstance(item, (tuple, list)) else 1
-
-    return sel_dims, sel_indices, sel_items
-
 class ParsedShape:
+    _dims = None
+    _indices = None
+    _ellipsis = None
 
-    def __init__(
-        self,
-        shape,
-        pattern,
-        dims,
-        indices,
-        ellipsis_shape,
-        tokens = (),
-        selection = None
-    ):
-        self._shape = tuple(shape)
-        self._pattern = pattern
-        self._ellipsis = list(ellipsis_shape) if exists(ellipsis_shape) else None
-        self._tokens = tuple(tokens)
-        self._selection = None
-        self._all_dims = dict(dims)
+    def __init__(self, pat, raw, out_shape, solved = None):
+        self._pat = pat
+        self._raw = raw
+        self._shape = out_shape
+        self._solved = solved
 
-        if exists(selection):
-            dims, indices, self._selection = _extract_selection(self._tokens, selection, dims, indices, self._ellipsis)
-            self._shape = tuple(dim for item in self._selection for dim in (item if isinstance(item, (tuple, list)) else (item,)))
+    def _resolve(self, name):
+        loc = self._pat.out_axes.get(name, _MISSING)
+        if loc is _MISSING:
+            return _MISSING
+        if not exists(loc):
+            return self._solved.get(name, _MISSING) if exists(self._solved) else _MISSING
+        return list(self._raw[loc]) if isinstance(loc, slice) else self._raw[loc]
 
-        self._dims = dict(dims)
-        self._indices = dict(indices)
+    def _get_dims(self):
+        if exists(self._dims):
+            return self._dims
+
+        raw, solved = self._raw, self._solved
+        dims = {}
+
+        for name, loc in self._pat.out_axes.items():
+            if not exists(loc):
+                if exists(solved) and name in solved:
+                    dims[name] = solved[name]
+            else:
+                dims[name] = list(raw[loc]) if isinstance(loc, slice) else raw[loc]
+
+        self._dims = dims
+        return dims
+
+    def _get_indices(self):
+        if exists(self._indices):
+            return self._indices
+
+        pat, ndim = self._pat, len(self._raw)
+        indices = {}
+
+        if pat.selection:
+            pos = 0
+            for name, loc in pat.selection:
+                if isinstance(loc, slice):
+                    start, stop, _ = loc.indices(ndim)
+                    length = stop - start
+                    indices[default(name, '...')] = slice(pos, pos + length)
+                    pos += length
+                else:
+                    indices[name] = pos
+                    pos += 1
+        else:
+            solved = self._solved
+            for name, loc in pat.axes.items():
+                if not exists(loc):
+                    if exists(solved) and name in solved:
+                        indices[name] = _pos(pat.group_pos[name], ndim)
+                elif isinstance(loc, slice):
+                    start, stop, _ = loc.indices(ndim)
+                    indices[name] = slice(start, stop)
+                else:
+                    indices[name] = _pos(loc, ndim)
+
+            if exists(pat.ellipsis_slice):
+                start, stop, _ = pat.ellipsis_slice.indices(ndim)
+                indices['...'] = slice(start, stop)
+
+        self._indices = indices
+        return indices
 
     @property
-    def pattern(self): return self._pattern
+    def pattern(self): return self._pat.pattern
     @property
     def shape(self): return self._shape
     @property
     def ndim(self): return len(self._shape)
     @property
-    def dims(self): return dict(self._dims)
+    def dims(self): return dict(self._get_dims())
     @property
-    def names(self): return tuple(self._dims.keys())
-    @property
-    def ellipsis(self): return self._ellipsis
+    def names(self): return tuple(self._get_dims()) if self._pat.groups else tuple(self._pat.out_axes)
     @property
     def total(self): return prod(self._shape)
 
-    def axis(self, name):
-        return self._indices.get(name)
+    @property
+    def ellipsis(self):
+        if not exists(self._pat.ellipsis_slice):
+            return None
+        if not exists(self._ellipsis):
+            self._ellipsis = list(self._raw[self._pat.ellipsis_slice])
+        return self._ellipsis
 
-    def keys(self):
-        return self._dims.keys()
-
-    def values(self):
-        return self._dims.values()
-
-    def items(self):
-        return self._dims.items()
+    def axis(self, name): return self._get_indices().get(name)
+    def keys(self): return self._get_dims().keys()
+    def values(self): return self._get_dims().values()
+    def items(self): return self._get_dims().items()
 
     def get(self, name, default = None):
         if name == '...':
-            return self._ellipsis if exists(self._ellipsis) else default
-        return self._dims.get(name, default)
+            return self.ellipsis if exists(self.ellipsis) else default
+        val = self._resolve(name)
+        return default if val is _MISSING else val
 
     def replace(self, **sizes):
-        shape = list(self._shape)
+        indices = self._get_indices()
+        out = list(self._shape)
+        resolved = []
+        has_slice = False
 
-        for name in sizes:
-            if name not in self._indices:
-                raise KeyError(f'axis "{name}" is not in pattern "{self._pattern}"')
+        for name, val in sizes.items():
+            idx = indices.get(name)
+            if not exists(idx):
+                raise KeyError(f'axis "{name}" is not in pattern "{self._pat.pattern}"')
+            has_slice |= isinstance(idx, slice)
+            resolved.append((idx, val))
 
-        def get_start(name):
-            idx = self._indices[name]
-            return idx.start if isinstance(idx, slice) else idx
+        if has_slice and len(resolved) > 1:
+            resolved.sort(key = lambda item: item[0].start if isinstance(item[0], slice) else item[0], reverse = True)
 
-        for name, size in sorted(sizes.items(), key = lambda item: get_start(item[0]), reverse = True):
-            index_or_slice = self._indices[name]
-            shape[index_or_slice] = list(size) if isinstance(size, (tuple, list)) else ([size] if isinstance(index_or_slice, slice) else size)
+        for idx, val in resolved:
+            out[idx] = list(val) if isinstance(val, (tuple, list)) else ([val] if isinstance(idx, slice) else val)
 
-        return tuple(shape)
+        return tuple(out)
 
     def matches(self, other):
         if isinstance(other, ParsedShape):
-            other = other.dims
+            other = other._get_dims()
         elif not isinstance(other, dict):
             raise TypeError(f'matches() expects a ParsedShape or dict, got {type(other).__name__}')
 
-        return all(self._dims[name] == size for name, size in other.items() if name in self._dims)
+        dims = self._get_dims()
+        return all(dims[name] == val for name, val in other.items() if name in dims)
 
     def __getattr__(self, name):
-        dims = self.__dict__.get('_dims')
-        if exists(dims) and name in dims:
-            return dims[name]
+        if '_pat' in self.__dict__:
+            val = self._resolve(name)
+            if val is not _MISSING:
+                return val
         raise AttributeError(f'ParsedShape has no axis named "{name}"')
 
     def __getitem__(self, name):
         if name == '...':
-            if not exists(self._ellipsis):
-                raise KeyError(f'pattern "{self._pattern}" has no ellipsis')
-            return self._ellipsis
-        if name not in self._dims:
-            raise KeyError(f'axis "{name}" is not in pattern "{self._pattern}"')
-        return self._dims[name]
+            if not exists(self.ellipsis):
+                raise KeyError(f'pattern "{self._pat.pattern}" has no ellipsis')
+            return self.ellipsis
+        val = self._resolve(name)
+        if val is not _MISSING:
+            return val
+        raise KeyError(f'axis "{name}" is not in pattern "{self._pat.pattern}"')
 
     def __contains__(self, name):
         if name == '...':
-            return exists(self._ellipsis)
-        return name in self._dims
+            return exists(self._pat.ellipsis_slice)
+        loc = self._pat.out_axes.get(name, _MISSING)
+        if loc is _MISSING:
+            return False
+        return True if exists(loc) else (exists(self._solved) and name in self._solved)
 
     # unpacking - iteration yields the flat parsed shape by default
     # `unpack` is the single override point, backing both `iter` and `len`
-    # e.g. a subclass may yield one value per pattern factor, with an ellipsis as a list
 
     def unpack(self):
-        yield from self._shape
+        return iter(self._shape)
 
     def __iter__(self):
+        if 'unpack' not in self.__dict__ and type(self).unpack is ParsedShape.unpack:
+            return iter(self._shape)
         return iter(self.unpack())
 
     def __len__(self):
+        if 'unpack' not in self.__dict__ and type(self).unpack is ParsedShape.unpack:
+            return len(self._shape)
         return sum(1 for _ in self)
 
     # int protocol - a parsed shape unpacking to a single dim can be used directly
-    # e.g. `num_tokens = size(logits, '... [l]')`
 
     def __index__(self):
-        if self.ndim != 1:
-            raise TypeError(f'cannot interpret shape {self._shape} as an int - expected exactly one dim, got {self.ndim}')
-
+        if len(self._shape) != 1:
+            raise TypeError(f'cannot interpret shape {self._shape} as an int - expected exactly one dim, got {len(self._shape)}')
         return self._shape[0]
 
     __int__ = __index__
 
     def __eq__(self, other):
         if isinstance(other, ParsedShape):
-            return self.names == other.names and self._shape == other._shape
+            return self._shape == other._shape and self.names == other.names
         if is_tensor(other):
-            other = other.shape
-        if isinstance(other, (tuple, list)):
+            return self._shape == other.shape
+        if isinstance(other, tuple):
+            return self._shape == other
+        if isinstance(other, list):
             return self._shape == tuple(other)
         return NotImplemented
 
     def __repr__(self):
-        return f'ParsedShape(pattern = {self._pattern!r}, shape = {self._shape!r}, dims = {self._dims!r})'
+        return f'ParsedShape(pattern = {self._pat.pattern!r}, shape = {self._shape!r}, dims = {self._get_dims()!r})'
 
 # assert_shape
 
@@ -549,108 +752,179 @@ def _is_pair(spec):
         and isinstance(spec[1], str)
     )
 
-def _validate_pairs(named_pairs, known):
-    for name, t, pattern in named_pairs:
-        _, names, _ = parse_pattern(pattern)
+def _assert_one(t, pat, assertions, label = None, check_keys = True):
+    if not assertions and pat.is_simple:
+        ndim = t.ndim
+        if (ndim >= pat.fixed_ndim) if pat.has_var else (ndim == pat.fixed_ndim):
+            return
+        err = _rank_error(t.shape, pat)
+        raise ShapeError(f'argument "{label}": {err}') if exists(label) else err
+
+    try:
+        _validate(pat, t.shape, assertions, True, check_keys = check_keys)
+    except ShapeError as err:
+        if exists(label):
+            raise ShapeError(f'argument "{label}": {err}') from None
+        raise
+
+def _validate_multi(pairs, assertions, shared_axes = None):
+    known = dict(assertions) if assertions else {}
+    last = len(pairs) - 1
+
+    for i, (label, t, pat) in enumerate(pairs):
+        raw = t.shape
 
         try:
-            parsed = shape(t, pattern, **{axis: size for axis, size in known.items() if axis in names})
+            solved = _validate(pat, raw, known, True, check_keys = False)
         except ShapeError as err:
-            label = f'argument "{name}": ' if exists(name) else ''
-            raise ShapeError(f'{label}{err}') from None
+            if exists(label):
+                raise ShapeError(f'argument "{label}": {err}') from None
+            raise
 
-        for axis, size in parsed._all_dims.items():
-            known.setdefault(axis, size)
+        if i == last:
+            continue
+
+        for axis, loc in pat.axes.items():
+            if axis in known or (exists(shared_axes) and axis not in shared_axes):
+                continue
+            if not exists(loc):
+                if exists(solved) and axis in solved:
+                    known[axis] = solved[axis]
+            elif isinstance(loc, slice):
+                known[axis] = tuple(raw[loc])
+            else:
+                known[axis] = raw[loc]
+
+def _check_multi_assertions(pats, assertions, context):
+    for axis, value in assertions.items():
+        assert isinstance(value, _ASSERT_TYPES), f'assertion for axis "{axis}" must be an int, tuple, or list, got {type(value).__name__}'
+        assert any(axis in pat.axes for pat in pats), f'asserted axis "{axis}" is not in any pattern{context}'
+
+def _signature_slots(fn):
+    params = inspect.signature(fn).parameters
+    slots, has_kwargs = {}, False
+    pos_cursor, first_arg, vararg_pos = 0, None, 0
+
+    for p in params.values():
+        kind = p.kind
+        if kind == inspect.Parameter.VAR_KEYWORD:
+            has_kwargs = True
+            continue
+        if kind == inspect.Parameter.VAR_POSITIONAL:
+            vararg_pos, pos_cursor = pos_cursor, None
+            continue
+
+        default_val = _MISSING if p.default is inspect.Parameter.empty else p.default
+        is_pos = kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        slot = (pos_cursor if is_pos else None, kind != inspect.Parameter.POSITIONAL_ONLY, default_val)
+        if is_pos:
+            pos_cursor += 1
+
+        slots[p.name] = slot
+        if not exists(first_arg) and p.name not in ('self', 'cls'):
+            first_arg = (p.name, slot)
+
+    return params, slots, has_kwargs, first_arg, vararg_pos
+
+def _extract_arg(args, kwargs, name, pos_idx, allow_kw, default_val):
+    if exists(pos_idx) and pos_idx < len(args):
+        return args[pos_idx]
+    return kwargs.get(name, default_val) if allow_kw else default_val
 
 def assert_shape(spec, *patterns, **assertions):
-    # direct invocation with tensor and pattern: assert_shape(t, 'b s d')
+    # direct: assert_shape(t, 'b s d')
 
     if is_tensor(spec):
-        assert len(patterns) == 1 and isinstance(patterns[0], str), \
-            'assert_shape(tensor, pattern) expects a single pattern string'
+        assert len(patterns) == 1 and isinstance(patterns[0], str), 'assert_shape(tensor, pattern) expects a single pattern string'
+        _assert_one(spec, parse_pattern(patterns[0]), assertions)
+        return
 
-        pairs = ((None, spec, patterns[0]),)
+    # direct: assert_shape((t, 'b s d')) or assert_shape([(t1, 'b s d'), (t2, 'b s')])
 
-    # direct invocation with pair or list of pairs: assert_shape((t, 'b s d')) or assert_shape([(t, 'b s d'), ...])
-
-    elif isinstance(spec, (tuple, list)):
+    if isinstance(spec, (tuple, list)):
         assert len(patterns) == 0, 'assert_shape() called directly expects a single (tensor, pattern) or list of pairs, got extra positional arguments'
 
         raw_pairs = (spec,) if _is_pair(spec) else spec
-        assert isinstance(raw_pairs, (list, tuple)) and len(raw_pairs) > 0 and all(_is_pair(p) for p in raw_pairs), \
-            f'assert_shape() called directly expects a (tensor, pattern) pair or list of pairs, got {type(spec).__name__}'
+        assert len(raw_pairs) > 0, f'assert_shape() called directly expects a (tensor, pattern) pair or list of pairs, got {type(spec).__name__}'
 
-        pairs = tuple((None, t, pattern) for t, pattern in raw_pairs)
+        if len(raw_pairs) == 1:
+            p = raw_pairs[0]
+            assert _is_pair(p), f'assert_shape() called directly expects a (tensor, pattern) pair or list of pairs, got {type(spec).__name__}'
+            _assert_one(p[0], parse_pattern(p[1]), assertions)
+            return
 
-    else:
-        pairs = None
+        pairs = []
+        for p in raw_pairs:
+            assert _is_pair(p), f'assert_shape() called directly expects a (tensor, pattern) pair or list of pairs, got {type(spec).__name__}'
+            pairs.append((None, p[0], parse_pattern(p[1])))
 
-    if exists(pairs):
-        all_names = set()
-        for _, _, pattern in pairs:
-            _, names, _ = parse_pattern(pattern)
-            all_names.update(names)
+        if assertions:
+            _check_multi_assertions([p[2] for p in pairs], assertions, '')
 
-        for axis in assertions:
-            assert axis in all_names, f'asserted axis "{axis}" is not in any pattern'
-
-        _validate_pairs(pairs, dict(assertions))
+        _validate_multi(pairs, assertions)
         return
 
-    # decorator invocation: @assert_shape('b s d') or @assert_shape({'x': 'b s d'})
+    # decorator: @assert_shape('b s d') or @assert_shape({'x': 'b s d'})
 
     is_dict = isinstance(spec, dict)
     assert is_dict or isinstance(spec, str), f'assert_shape() expects a tensor, (tensor, pattern) pair, list of pairs, pattern string, or dict, got {type(spec).__name__}'
+    assert len(patterns) == 0, 'assert_shape() decorator does not accept extra positional arguments'
 
     def decorator(fn):
-        signature = inspect.signature(fn)
-
-        # normalize to a mapping of argument name -> pattern
+        params, slots, has_kwargs, first_arg, vararg_pos = _signature_slots(fn)
 
         if is_dict:
-            patterns_by_arg = spec
-            has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
-
             if not has_kwargs:
                 for arg_name in spec:
-                    assert arg_name in signature.parameters, f'argument "{arg_name}" not found in function signature'
-        else:
-            arg_name = next(
-                (
-                    p.name for p in signature.parameters.values()
-                    if p.name not in ('self', 'cls') and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-                ),
-                None
+                    assert arg_name in params, f'argument "{arg_name}" not found in function signature'
+
+            entries = tuple(
+                (arg_name, arg_name, *slots.get(arg_name, (None, True, _MISSING)), parse_pattern(pattern))
+                for arg_name, pattern in spec.items()
             )
-            patterns_by_arg = {arg_name: spec}
+            pats = tuple(e[5] for e in entries)
+        else:
+            pat = parse_pattern(spec)
+            pats = (pat,)
+            arg_name, slot = first_arg if exists(first_arg) else (None, (vararg_pos, False, _MISSING))
+            entries = ((None, arg_name, *slot, pat),)
 
-        all_names = set()
-        for pattern in patterns_by_arg.values():
-            _, names, _ = parse_pattern(pattern)
-            all_names.update(names)
+        if assertions:
+            _check_multi_assertions(pats, assertions, f' of {spec}')
 
-        for axis in assertions:
-            assert axis in all_names, f'asserted axis "{axis}" is not in any pattern of {spec}'
+        # precomputed slot extraction avoids inspect.Signature.bind on every call
+
+        if len(entries) == 1:
+            label, name, pos_idx, allow_kw, default_val, pat = entries[0]
+
+            @wraps(fn)
+            def inner(*args, **kwargs):
+                val = _extract_arg(args, kwargs, name, pos_idx, allow_kw, default_val)
+                if is_tensor(val):
+                    _assert_one(val, pat, assertions, label, check_keys = False)
+                return fn(*args, **kwargs)
+
+            return inner
+
+        seen, shared = set(), set()
+        for pat in pats:
+            for axis in pat.axes:
+                (shared if axis in seen else seen).add(axis)
+        shared_axes = frozenset(shared)
 
         @wraps(fn)
         def inner(*args, **kwargs):
-            bound = signature.bind(*args, **kwargs)
-            bound.apply_defaults()
+            active = []
+            for label, name, pos_idx, allow_kw, default_val, pat in entries:
+                val = _extract_arg(args, kwargs, name, pos_idx, allow_kw, default_val)
+                if is_tensor(val):
+                    active.append((label, val, pat))
 
-            if not is_dict and not exists(arg_name):
-                named_pairs = (
-                    (None, arg, spec)
-                    for arg in args[:1]
-                    if is_tensor(arg)
-                )
-            else:
-                named_pairs = (
-                    (name, bound.arguments.get(name), pattern)
-                    for name, pattern in patterns_by_arg.items()
-                    if is_tensor(bound.arguments.get(name))
-                )
-
-            _validate_pairs(named_pairs, dict(assertions))
+            if len(active) == 1:
+                label, val, pat = active[0]
+                _assert_one(val, pat, assertions, label, check_keys = False)
+            elif active:
+                _validate_multi(active, assertions, shared_axes)
 
             return fn(*args, **kwargs)
 
